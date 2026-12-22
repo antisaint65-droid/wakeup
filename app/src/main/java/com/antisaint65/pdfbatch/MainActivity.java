@@ -39,22 +39,22 @@ public class MainActivity extends Activity {
 
         LinearLayout opt = new LinearLayout(this);
         opt.setGravity(Gravity.CENTER_VERTICAL);
-        opt.addView(label("PDFs per folder", 16));
+        opt.addView(label("Files per folder", 16));
         size = new Spinner(this);
         ArrayAdapter<String> sizes = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, new String[]{"50", "100", "300", "All in one"});
         sizes.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         size.setAdapter(sizes);
         size.setMinimumHeight(dp(48));
         SharedPreferences prefs = getPreferences(MODE_PRIVATE);
-        size.setSelection(prefs.getInt("size", 0));
+        size.setSelection(prefs.getInt("perFolder", 3));
         opt.addView(size, new LinearLayout.LayoutParams(0, -2, 1));
         clear = button("Clear list", v -> { Batch.clear(); refresh(); });
         opt.addView(clear);
         root.addView(opt);
         copy = new CheckBox(this);
-        copy.setText("Also copy existing PDFs into the folder");
+        copy.setText("Put existing PDFs in the folder too");
         copy.setTextSize(16); copy.setMinHeight(dp(48));
-        copy.setChecked(prefs.getBoolean("copy", false));
+        copy.setChecked(prefs.getBoolean("copyPdfs", true));
         root.addView(copy);
 
         status = label("", 16);
@@ -68,7 +68,7 @@ public class MainActivity extends Activity {
         ListView lv = new ListView(this);
         lv.setAdapter(list = adapter());
         mid.addView(lv);
-        empty = label("Add the files you want as PDFs. Files that are already PDFs are skipped; the rest are converted.\n\nFor a really big batch, use Add a folder.\n\n"
+        empty = label("Add the files you want as PDFs. Everything ends up in one folder: PDFs are copied as they are, other files are converted, and audio is copied because NotebookLM can use it. Your originals are never changed.\n\nFor a really big batch, use Add a folder.\n\n"
                 + "Works with Word, Excel, PowerPoint, photos, text, CSV, web pages, RTF, OpenDocument and e-books.", 16);
         empty.setPadding(0, dp(24), 0, 0);
         mid.addView(empty);
@@ -76,7 +76,7 @@ public class MainActivity extends Activity {
 
         convert = button("Convert", v -> convertOrStop());
         root.addView(convert, new LinearLayout.LayoutParams(-1, dp(56)));
-        share = button("Share PDFs", v -> chooseSet());
+        share = button("Share files", v -> chooseSet());
         open = button("Open folder", v -> openFolder());
         root.addView(row(share, open));
         setContentView(root);
@@ -158,7 +158,7 @@ public class MainActivity extends Activity {
     private void convertOrStop() {
         if (Batch.running) { Batch.cancel = true; return; }
         int at = size.getSelectedItemPosition();
-        getPreferences(MODE_PRIVATE).edit().putInt("size", at).putBoolean("copy", copy.isChecked()).apply();
+        getPreferences(MODE_PRIVATE).edit().putInt("perFolder", at).putBoolean("copyPdfs", copy.isChecked()).apply();
         Batch.copyPdfs = copy.isChecked();
         Batch.perSet = SIZES[at];
         if (Batch.count(Batch.WAITING) == 0) { // finished: run the whole list again into a new folder
@@ -173,36 +173,36 @@ public class MainActivity extends Activity {
         int n = Batch.sets.size();
         if (n == 1) { send(0); return; }
         String[] names = new String[n];
-        for (int i = 0; i < n; i++) names[i] = "Set " + (i + 1) + " (" + Batch.sets.get(i).size() + " PDFs)";
+        for (int i = 0; i < n; i++) names[i] = "Set " + (i + 1) + " (" + Batch.sets.get(i).size() + " files)";
         new AlertDialog.Builder(this).setTitle("Share which set?").setItems(names, (d, i) -> send(i)).show();
     }
     private void send(int set) {
         ArrayList<Uri> us = new ArrayList<>(Batch.sets.get(set));
         if (us.size() > 500) { toast("Too many to share at once. Pick them from the folder instead"); return; }
-        Intent i = new Intent(Intent.ACTION_SEND_MULTIPLE).setType("application/pdf").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        Intent i = new Intent(Intent.ACTION_SEND_MULTIPLE).setType(Batch.count(Batch.KEPT) > 0 ? "*/*" : "application/pdf").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         i.putParcelableArrayListExtra(Intent.EXTRA_STREAM, us);
-        ClipData c = ClipData.newRawUri("PDFs", us.get(0));
+        ClipData c = ClipData.newRawUri("Files", us.get(0));
         for (int k = 1; k < us.size(); k++) c.addItem(new ClipData.Item(us.get(k)));
         i.setClipData(c);
-        startActivity(Intent.createChooser(i, "Send PDFs to"));
+        startActivity(Intent.createChooser(i, "Send files to"));
     }
     private void openFolder() {
         Uri u = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:" + Batch.folder);
         try { startActivity(new Intent(Intent.ACTION_VIEW).setDataAndType(u, DocumentsContract.Document.MIME_TYPE_DIR).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)); }
         catch (RuntimeException e) {
-            new AlertDialog.Builder(this).setTitle("Your PDFs are here").setMessage("Open My Files, then Internal storage, then:\n\n" + Batch.folder).setPositiveButton("OK", null).show();
+            new AlertDialog.Builder(this).setTitle("Your files are here").setMessage("Open My Files, then Internal storage, then:\n\n" + Batch.folder).setPositiveButton("OK", null).show();
         }
     }
 
     // ---- screen ----
 
     private void refresh() {
-        int n = Batch.items.size(), pdf = Batch.count(Batch.PDF), made = Batch.count(Batch.CONVERTED), bad = Batch.count(Batch.FAILED), ok = pdf + made;
+        int n = Batch.items.size(), pdf = Batch.count(Batch.PDF), made = Batch.count(Batch.CONVERTED), bad = Batch.count(Batch.FAILED), kept = Batch.count(Batch.KEPT), ok = pdf + made + kept;
         boolean run = Batch.running, has = !run && !Batch.sets.isEmpty(), idle = !run && scanning == 0;
         empty.setVisibility(n == 0 && scanning == 0 ? View.VISIBLE : View.GONE);
         status.setText(scanning > 0 ? "Finding files\u2026 " + n : n == 0 ? "" : run ? "Working: " + (ok + bad) + " of " + n
                 : ok + bad == 0 ? n + (n == 1 ? " file ready" : " files ready")
-                : (Batch.problem.isEmpty() ? "" : Batch.problem + "\n") + made + " converted, " + pdf + (Batch.copyPdfs ? " PDFs copied" : " already PDF") + (bad > 0 ? ", " + bad + " couldn't be converted" : "") + (ok + bad < n ? ", " + (n - ok - bad) + " left" : ""));
+                : (Batch.problem.isEmpty() ? "" : Batch.problem + "\n") + made + " converted, " + pdf + (Batch.copyPdfs ? " PDFs copied" : " PDFs skipped") + (kept > 0 ? ", " + kept + " kept as they are" : "") + (bad > 0 ? ", " + bad + " left out" : "") + (ok + bad < n ? ", " + (n - ok - bad) + " left" : ""));
         bar.setVisibility(run ? View.VISIBLE : View.GONE);
         bar.setMax(Math.max(1, n)); bar.setProgress(ok + bad);
         addFiles.setEnabled(idle); addFolder.setEnabled(idle); size.setEnabled(idle && (ok + bad == 0 || ok + bad == n)); copy.setEnabled(size.isEnabled()); clear.setEnabled(idle && n > 0);
@@ -228,7 +228,7 @@ public class MainActivity extends Activity {
                 Batch.Item i = shown.get(p);
                 ((TextView) v.findViewById(android.R.id.text1)).setText(i.name);
                 TextView t = v.findViewById(android.R.id.text2);
-                t.setText(i.state == Batch.WAITING ? "Waiting" : i.state == Batch.WORKING ? "Working\u2026" : i.state == Batch.FAILED ? "Not converted: " + i.note : i.note);
+                t.setText(i.state == Batch.WAITING ? "Waiting" : i.state == Batch.WORKING ? "Working\u2026" : i.state == Batch.FAILED ? "Left out: " + i.note : i.note);
                 boolean dark = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
                 t.setTextColor(i.state == Batch.FAILED ? (dark ? 0xFFFF8A80 : 0xFFB3261E) : (dark ? 0xFFBDBDBD : 0xFF5F5F5F));
                 return v;

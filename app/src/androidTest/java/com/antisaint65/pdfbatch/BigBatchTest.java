@@ -27,10 +27,12 @@ public class BigBatchTest extends Instrumentation {
         File dir = new File(app.getFilesDir(), "in"); dir.mkdirs();
         List<String> kinds = new ArrayList<>();
         for (String a : getContext().getAssets().list("")) if (a.contains(".") && !a.equals("real.pdf")) kinds.add(a);
-        int bad = 0;
+        int bad = 0, audio = 0;
+        Map<String, String> before = new HashMap<>();
         for (int i = 0; i < N; i++) {
             String a = i % 2 == 0 ? "real.pdf" : kinds.get(i / 2 % kinds.size());
             if (a.equals("k.doc")) bad++;
+            if (a.equals("talk.mp3") || a.equals("scan.tif")) audio++;
             File f = new File(dir, i + "_" + a);
             try (InputStream in = getContext().getAssets().open(a); OutputStream o = new FileOutputStream(f)) { byte[] b = new byte[65536]; for (int n; (n = in.read(b)) > 0; ) o.write(b, 0, n); }
             Batch.add(Uri.fromFile(f), f.getName());
@@ -41,6 +43,7 @@ public class BigBatchTest extends Instrumentation {
         try (PrintWriter w = new PrintWriter(txt)) { for (int i = 0; i < 40000; i++) w.print("word" + i + " "); }
         Batch.add(Uri.fromFile(csv), "long.csv"); Batch.add(Uri.fromFile(txt), "long.txt");
         int total = N + 2;
+        for (File f : dir.listFiles()) before.put(f.getName(), hash(new FileInputStream(f)));
         need(Batch.items.size() == total, "added " + Batch.items.size());
 
         Activity act = startActivitySync(new Intent(app, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
@@ -65,19 +68,35 @@ public class BigBatchTest extends Instrumentation {
         StringBuilder why = new StringBuilder();
         for (Batch.Item i : Batch.items) if (i.state == Batch.FAILED && !i.name.endsWith("k.doc") && why.length() < 600) why.append(i.name).append(": ").append(i.note).append("; ");
         need(why.length() == 0, why.toString());
-        need(Batch.count(Batch.PDF) == N / 2, "pdfs skipped " + Batch.count(Batch.PDF));
+        need(Batch.count(Batch.KEPT) == audio, "kept " + Batch.count(Batch.KEPT));
+        need(Batch.count(Batch.PDF) == N / 2, "pdfs copied " + Batch.count(Batch.PDF));
         need(Batch.count(Batch.FAILED) == bad, "failed " + Batch.count(Batch.FAILED));
         need(folder.equals(Batch.folder), "continue changed folder");
-        int out = 0, pages = 0, biggest = 0;
+        for (File f : dir.listFiles()) need(hash(new FileInputStream(f)).equals(before.get(f.getName())), "original changed: " + f.getName());
+        need(dir.list().length == total, "originals missing");
+        need(Batch.sets.size() == 1, "folders " + Batch.sets.size());
+        Set<String> same = new HashSet<>(before.values());
+        int out = 0, pages = 0, biggest = 0, exact = 0;
         for (List<Uri> s : Batch.sets) {
-            need(s.size() <= 50, "set of " + s.size());
+            
             for (Uri u : s) {
                 out++;
+                if (same.contains(hash(app.getContentResolver().openInputStream(u)))) exact++;
+                if (!"application/pdf".equals(app.getContentResolver().getType(u))) continue;
                 try (ParcelFileDescriptor p = app.getContentResolver().openFileDescriptor(u, "r"); PdfRenderer d = new PdfRenderer(p)) { need(d.getPageCount() > 0, "empty pdf"); pages += d.getPageCount(); biggest = Math.max(biggest, d.getPageCount()); }
             }
         }
-        need(out == total - N / 2 - bad, "output count " + out);
-        return total + " files, " + N / 2 + " PDFs skipped, " + out + " converted and opened, " + bad + " old .doc refused, " + Batch.sets.size() + " sets, " + pages + " pages, longest " + biggest + ", " + secs + "s incl. stop+continue";
+        need(out == total - bad, "output count " + out);
+        need(exact == N / 2 + audio, "exact copies " + exact);
+        return total + " files, " + N / 2 + " PDFs + " + audio + " audio/tif copied byte for byte, " + (out - exact) + " converted and opened, all originals unchanged, " + bad + " old .doc refused, " + out + " files in 1 folder, " + pages + " pages, longest " + biggest + ", " + secs + "s incl. stop+continue";
+    }
+    private static String hash(InputStream in) throws Exception {
+        try (InputStream i = in) {
+            java.security.MessageDigest m = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] b = new byte[65536];
+            for (int n; (n = i.read(b)) > 0; ) m.update(b, 0, n);
+            return new java.math.BigInteger(1, m.digest()).toString(16);
+        }
     }
     private void shot(String name) throws IOException {
         SystemClock.sleep(700);

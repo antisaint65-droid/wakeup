@@ -17,6 +17,9 @@ import java.util.*;
 /** Converts the batch in the background, so it keeps going with the screen off. */
 public class ConvertService extends Service {
     private static final String CH = "convert";
+    /** Can't become a PDF here, but NotebookLM takes them directly (Google's list, Dec 2026): audio, and a few picture types. */
+    private static final Set<String> AS_IS = new HashSet<>(Arrays.asList(("mp3 wav m4a aac ogg opus wma aif aiff aifc amr au avi mp4 mpeg 3gp 3g2 mid ra ram snd cda "
+            + "tif tiff jp2 ico").split(" ")));
 
     @Override public IBinder onBind(Intent i) { return null; }
 
@@ -76,16 +79,29 @@ public class ConvertService extends Service {
     private void one(Batch.Item it, File tmp) throws Exception {
         if (!tmp.isDirectory() && !tmp.mkdirs()) throw new IOException("Phone storage is full");
         wipe(tmp);
-        if (!Batch.copyPdfs && isPdf(it.uri)) { it.note = "Already a PDF, skipped"; it.state = Batch.PDF; return; }
+        String ext = it.name.substring(it.name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT);
+        boolean asIs = AS_IS.contains(ext);
+        if ((asIs || !Batch.copyPdfs) && isPdf(it.uri)) {
+            asIs = false;
+            if (!Batch.copyPdfs) { it.note = "Already a PDF, skipped"; it.state = Batch.PDF; return; }
+        }
         File in = new File(tmp, "in");
         try (InputStream s = open(it.uri); OutputStream o = new FileOutputStream(in)) { copy(s, o); }
+        if (asIs) {
+            if (in.length() == 0) throw new IOException("The file is empty");
+            if (in.length() > 200L << 20) throw new IOException("Over 200 MB, too big for NotebookLM");
+            save(in, it.name.replaceFirst("\\.[^.]*$", ""), ext);
+            it.note = "Not a PDF, but NotebookLM can use it. Copied as it is";
+            it.state = Batch.KEPT;
+            return;
+        }
         Kind k = Kind.detect(in, it.name);
         List<File> out;
         if (k == Kind.PDF) { check(in); out = Collections.singletonList(in); }
         else if (k == Kind.IMAGE) out = Collections.singletonList(photo(in, new File(tmp, "out.pdf")));
         else try (Doc d = Readers.read(in, k)) { out = new Renderer(tmp, () -> Batch.cancel).render(d); }
         String base = k == Kind.PDF || it.name.lastIndexOf('.') > 0 ? it.name.replaceFirst("\\.[^.]*$", "") : it.name;
-        for (int i = 0; i < out.size(); i++) save(out.get(i), base + (out.size() > 1 ? " part " + (i + 1) : ""));
+        for (int i = 0; i < out.size(); i++) save(out.get(i), base + (out.size() > 1 ? " part " + (i + 1) : ""), "pdf");
         it.note = (k == Kind.PDF ? "Already a PDF, copied" : "Converted") + (out.size() > 1 ? " in " + out.size() + " parts" : "")
                 + (out.get(0).length() > 200L << 20 ? ". Over 200 MB, may be too big for NotebookLM" : "");
         it.state = k == Kind.PDF ? Batch.PDF : Batch.CONVERTED;
@@ -141,17 +157,18 @@ public class ConvertService extends Service {
         return out;
     }
 
-    private void save(File f, String base) throws IOException {
+    private void save(File f, String base, String ext) throws IOException {
         base = base.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_").trim();
         if (base.isEmpty()) base = "Untitled";
         if (base.length() > 80) base = base.substring(0, 80).trim();
         String name = base;
-        for (int i = 2; !Batch.used.add(name.toLowerCase(Locale.ROOT)); i++) name = base + " (" + i + ")";
+        for (int i = 2; !Batch.used.add((name + "." + ext).toLowerCase(Locale.ROOT)); i++) name = base + " (" + i + ")";
         int per = Batch.perSet, set = per > 0 ? Batch.written / per : 0;
         ContentResolver r = getContentResolver();
         ContentValues v = new ContentValues();
-        v.put(MediaStore.MediaColumns.DISPLAY_NAME, name + ".pdf");
-        v.put(MediaStore.MediaColumns.MIME_TYPE, "application/pdf");
+        v.put(MediaStore.MediaColumns.DISPLAY_NAME, name + "." + ext);
+        String mime = ext.equals("pdf") ? "application/pdf" : android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+        v.put(MediaStore.MediaColumns.MIME_TYPE, mime == null ? "application/octet-stream" : mime);
         v.put(MediaStore.MediaColumns.RELATIVE_PATH, Batch.folder + (per > 0 ? "/Set " + (set + 1) : "") + "/");
         v.put(MediaStore.MediaColumns.IS_PENDING, 1);
         Uri u = r.insert(MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), v);

@@ -11,5 +11,6 @@ find out -name '*_a.pdf' | sort | head -1 | while read f; do pdftoppm -r 60 -png
 for n in b c h; do f=$(find out -name "*_$n.pdf" | sort | head -1); pdftoppm -r 60 -png -f 1 -l 1 "$f" shots/$n; done
 f=$(find out -name long.pdf | head -1); g=$(find out -name 'long (2).pdf' | head -1); pdftoppm -r 60 -png -f 2 -l 2 "$f" shots/long
 echo "::notice title=row check::table rows $(pdftotext -layout "$f" - | grep -oE 'Person [0-9]+' | sort -u | wc -l) of 5000 (total $(pdftotext -layout "$f" - | grep -oE 'Person [0-9]+' | wc -l)); words $(pdftotext "$g" - | grep -oE 'word[0-9]+' | sort -u | wc -l) of 40000 (total $(pdftotext "$g" - | grep -oE 'word[0-9]+' | wc -l))"
+echo "::notice title=folder::$(find out -type f | sed "s/.*\.//" | sort | uniq -c | tr "\n" " ") in $(find out -mindepth 1 -type d | wc -l) folder"
 montage shots/*.png -tile 4x -geometry 480x+8+8 -background gray test-report.png || true
 grep -q PASS result.txt
