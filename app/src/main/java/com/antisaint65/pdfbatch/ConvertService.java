@@ -17,8 +17,6 @@ import java.util.*;
 /** Converts the batch in the background, so it keeps going with the screen off. */
 public class ConvertService extends Service {
     private static final String CH = "convert";
-    private final Set<String> used = new HashSet<>();
-    private int written;
 
     @Override public IBinder onBind(Intent i) { return null; }
 
@@ -27,7 +25,7 @@ public class ConvertService extends Service {
                 new NotificationChannel(CH, "Converting", NotificationManager.IMPORTANCE_LOW));
         startForeground(1, note(0, 1), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
         if (Batch.running) return START_NOT_STICKY;
-        Batch.running = true; Batch.cancel = false;
+        Batch.running = true; Batch.cancel = false; Batch.problem = "";
         PowerManager.WakeLock wl = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "pdfbatch:convert");
         wl.acquire(6 * 3600 * 1000L);
         new Thread(() -> {
@@ -47,13 +45,16 @@ public class ConvertService extends Service {
     }
 
     private void run() {
-        Batch.folder = "Documents/PDF Batches/" + new SimpleDateFormat("yyyy-MM-dd HH.mm.ss", Locale.US).format(new Date());
-        Batch.sets.clear(); used.clear(); written = 0;
+        if (Batch.folder.isEmpty()) Batch.folder = "Documents/PDF Batches/" + new SimpleDateFormat("yyyy-MM-dd HH.mm.ss", Locale.US).format(new Date());
         List<Batch.Item> todo = new ArrayList<>(Batch.items);
         File tmp = new File(getCacheDir(), "work");
         int done = 0;
+        long shown = 0;
         for (Batch.Item it : todo) {
             if (Batch.cancel) break;
+            done++;
+            if (it.state != Batch.WAITING) continue; // done before Stop was pressed
+            if (getCacheDir().getUsableSpace() < 150L << 20) { Batch.problem = "Stopped: phone storage is almost full. Free some space, then continue."; break; }
             it.state = Batch.WORKING;
             try { one(it, tmp); }
             catch (OutOfMemoryError e) { fail(it, "Too big for the phone's memory"); }
@@ -63,7 +64,10 @@ public class ConvertService extends Service {
                         : e instanceof SecurityException ? "No permission to open it. Add it again" : "Couldn't read this file; it may be damaged");
             }
             wipe(tmp);
-            getSystemService(NotificationManager.class).notify(1, note(++done, todo.size()));
+            if (SystemClock.elapsedRealtime() - shown > 700) {
+                shown = SystemClock.elapsedRealtime();
+                getSystemService(NotificationManager.class).notify(1, note(done, todo.size()));
+            }
         }
     }
     private static void fail(Batch.Item it, String why) { it.note = why; it.state = Batch.FAILED; }
@@ -72,6 +76,7 @@ public class ConvertService extends Service {
     private void one(Batch.Item it, File tmp) throws Exception {
         if (!tmp.isDirectory() && !tmp.mkdirs()) throw new IOException("Phone storage is full");
         wipe(tmp);
+        if (!Batch.copyPdfs && isPdf(it.uri)) { it.note = "Already a PDF, skipped"; it.state = Batch.PDF; return; }
         File in = new File(tmp, "in");
         try (InputStream s = open(it.uri); OutputStream o = new FileOutputStream(in)) { copy(s, o); }
         Kind k = Kind.detect(in, it.name);
@@ -83,7 +88,15 @@ public class ConvertService extends Service {
         for (int i = 0; i < out.size(); i++) save(out.get(i), base + (out.size() > 1 ? " part " + (i + 1) : ""));
         it.note = (k == Kind.PDF ? "Already a PDF, copied" : "Converted") + (out.size() > 1 ? " in " + out.size() + " parts" : "")
                 + (out.get(0).length() > 200L << 20 ? ". Over 200 MB, may be too big for NotebookLM" : "");
-        it.state = k == Kind.PDF ? Batch.COPIED : Batch.CONVERTED;
+        it.state = k == Kind.PDF ? Batch.PDF : Batch.CONVERTED;
+    }
+
+    /** Reads only the first bytes, so PDFs of any size are skipped at once. */
+    private boolean isPdf(Uri u) throws IOException {
+        byte[] b = new byte[1024];
+        int n = 0;
+        try (InputStream s = open(u)) { for (int r; n < b.length && (r = s.read(b, n, b.length - n)) > 0; ) n += r; }
+        return new String(b, 0, n, java.nio.charset.StandardCharsets.ISO_8859_1).contains("%PDF-");
     }
 
     private InputStream open(Uri u) throws IOException {
@@ -133,8 +146,8 @@ public class ConvertService extends Service {
         if (base.isEmpty()) base = "Untitled";
         if (base.length() > 80) base = base.substring(0, 80).trim();
         String name = base;
-        for (int i = 2; !used.add(name.toLowerCase(Locale.ROOT)); i++) name = base + " (" + i + ")";
-        int per = Batch.perSet, set = per > 0 ? written / per : 0;
+        for (int i = 2; !Batch.used.add(name.toLowerCase(Locale.ROOT)); i++) name = base + " (" + i + ")";
+        int per = Batch.perSet, set = per > 0 ? Batch.written / per : 0;
         ContentResolver r = getContentResolver();
         ContentValues v = new ContentValues();
         v.put(MediaStore.MediaColumns.DISPLAY_NAME, name + ".pdf");
@@ -151,7 +164,7 @@ public class ConvertService extends Service {
         r.update(u, v, null, null);
         while (Batch.sets.size() <= set) Batch.sets.add(new ArrayList<>());
         Batch.sets.get(set).add(u);
-        written++;
+        Batch.written++;
     }
     private static void copy(InputStream i, OutputStream o) throws IOException {
         byte[] b = new byte[1 << 16];

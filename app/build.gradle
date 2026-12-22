@@ -5,6 +5,7 @@ android {
     defaultConfig {
         applicationId 'com.antisaint65.pdfbatch'
         minSdk 29
+        testInstrumentationRunner 'com.antisaint65.pdfbatch.BigBatchTest'
         targetSdk 34
         versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1').toInteger())
         versionName "1.0.${versionCode}"

@@ -22,6 +22,8 @@ public class MainActivity extends Activity {
     private ProgressBar bar;
     private Button addFiles, addFolder, clear, convert, share, open;
     private Spinner size;
+    private CheckBox copy;
+    private boolean was = true;
     private BaseAdapter list;
     private volatile int scanning;
 
@@ -46,9 +48,14 @@ public class MainActivity extends Activity {
         SharedPreferences prefs = getPreferences(MODE_PRIVATE);
         size.setSelection(prefs.getInt("size", 0));
         opt.addView(size, new LinearLayout.LayoutParams(0, -2, 1));
-        clear = button("Clear list", v -> { Batch.items.clear(); Batch.sets.clear(); refresh(); });
+        clear = button("Clear list", v -> { Batch.clear(); refresh(); });
         opt.addView(clear);
         root.addView(opt);
+        copy = new CheckBox(this);
+        copy.setText("Also copy existing PDFs into the folder");
+        copy.setTextSize(16); copy.setMinHeight(dp(48));
+        copy.setChecked(prefs.getBoolean("copy", false));
+        root.addView(copy);
 
         status = label("", 16);
         status.setTypeface(Typeface.DEFAULT_BOLD);
@@ -61,7 +68,7 @@ public class MainActivity extends Activity {
         ListView lv = new ListView(this);
         lv.setAdapter(list = adapter());
         mid.addView(lv);
-        empty = label("Add the files you want as PDFs. Files that are already PDFs are copied as they are; the rest are converted.\n\n"
+        empty = label("Add the files you want as PDFs. Files that are already PDFs are skipped; the rest are converted.\n\nFor a really big batch, use Add a folder.\n\n"
                 + "Works with Word, Excel, PowerPoint, photos, text, CSV, web pages, RTF, OpenDocument and e-books.", 16);
         empty.setPadding(0, dp(24), 0, 0);
         mid.addView(empty);
@@ -78,10 +85,10 @@ public class MainActivity extends Activity {
         refresh();
     }
     @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); shared(i); }
-    @Override protected void onResume() { super.onResume(); ui.post(tick); }
+    @Override protected void onResume() { super.onResume(); was = true; ui.post(tick); }
     @Override protected void onPause() { super.onPause(); ui.removeCallbacks(tick); }
     private final Runnable tick = new Runnable() {
-        @Override public void run() { refresh(); ui.removeCallbacks(this); ui.postDelayed(this, 500); }
+        @Override public void run() { boolean busy = Batch.running || scanning > 0; if (busy || was) refresh(); was = busy; ui.removeCallbacks(this); ui.postDelayed(this, 500); }
     };
 
     // ---- choosing files ----
@@ -124,7 +131,7 @@ public class MainActivity extends Activity {
         }).start();
     }
     /** Adding files after a finished batch starts a new list. */
-    private void fresh() { if (!Batch.sets.isEmpty() && !Batch.running) { Batch.items.clear(); Batch.sets.clear(); } }
+    private void fresh() { if (!Batch.running && !Batch.items.isEmpty() && Batch.count(Batch.WAITING) == 0) Batch.clear(); }
 
     private String name(Uri u) {
         try (Cursor c = getContentResolver().query(u, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
@@ -151,9 +158,13 @@ public class MainActivity extends Activity {
     private void convertOrStop() {
         if (Batch.running) { Batch.cancel = true; return; }
         int at = size.getSelectedItemPosition();
-        getPreferences(MODE_PRIVATE).edit().putInt("size", at).apply();
+        getPreferences(MODE_PRIVATE).edit().putInt("size", at).putBoolean("copy", copy.isChecked()).apply();
+        Batch.copyPdfs = copy.isChecked();
         Batch.perSet = SIZES[at];
-        synchronized (Batch.items) { for (Batch.Item i : Batch.items) { i.state = Batch.WAITING; i.note = ""; } }
+        if (Batch.count(Batch.WAITING) == 0) { // finished: run the whole list again into a new folder
+            Batch.forgetOutput();
+            synchronized (Batch.items) { for (Batch.Item i : Batch.items) { i.state = Batch.WAITING; i.note = ""; } }
+        }
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 0); // only for the progress note; converting works without it
         startForegroundService(new Intent(this, ConvertService.class));
@@ -186,16 +197,16 @@ public class MainActivity extends Activity {
     // ---- screen ----
 
     private void refresh() {
-        int n = Batch.items.size(), ok = Batch.count(Batch.COPIED) + Batch.count(Batch.CONVERTED), bad = Batch.count(Batch.FAILED);
+        int n = Batch.items.size(), pdf = Batch.count(Batch.PDF), made = Batch.count(Batch.CONVERTED), bad = Batch.count(Batch.FAILED), ok = pdf + made;
         boolean run = Batch.running, has = !run && !Batch.sets.isEmpty(), idle = !run && scanning == 0;
         empty.setVisibility(n == 0 && scanning == 0 ? View.VISIBLE : View.GONE);
         status.setText(scanning > 0 ? "Finding files\u2026 " + n : n == 0 ? "" : run ? "Working: " + (ok + bad) + " of " + n
                 : ok + bad == 0 ? n + (n == 1 ? " file ready" : " files ready")
-                : ok + " ready as PDF" + (bad > 0 ? ", " + bad + " couldn't be converted" : "") + (ok + bad < n ? ", " + (n - ok - bad) + " not started" : ""));
+                : (Batch.problem.isEmpty() ? "" : Batch.problem + "\n") + made + " converted, " + pdf + (Batch.copyPdfs ? " PDFs copied" : " already PDF") + (bad > 0 ? ", " + bad + " couldn't be converted" : "") + (ok + bad < n ? ", " + (n - ok - bad) + " left" : ""));
         bar.setVisibility(run ? View.VISIBLE : View.GONE);
         bar.setMax(Math.max(1, n)); bar.setProgress(ok + bad);
-        addFiles.setEnabled(idle); addFolder.setEnabled(idle); size.setEnabled(idle); clear.setEnabled(idle && n > 0);
-        convert.setText(run ? (Batch.cancel ? "Stopping\u2026" : "Stop") : ok + bad > 0 ? "Convert again" : "Convert to PDF");
+        addFiles.setEnabled(idle); addFolder.setEnabled(idle); size.setEnabled(idle && (ok + bad == 0 || ok + bad == n)); copy.setEnabled(size.isEnabled()); clear.setEnabled(idle && n > 0);
+        convert.setText(run ? (Batch.cancel ? "Stopping\u2026" : "Stop") : ok + bad == n && n > 0 ? "Convert again" : ok + bad > 0 ? "Continue" : "Convert to PDF");
         convert.setEnabled(run ? !Batch.cancel : idle && n > 0);
         share.setVisibility(has ? View.VISIBLE : View.GONE); open.setVisibility(has ? View.VISIBLE : View.GONE);
         list.notifyDataSetChanged();
